@@ -345,111 +345,140 @@ static inline u64 hcl_hash(void *in, size_t len) {
 #define HCL_DELETED 0b11111110
 
 // returns the index of the next empty slot, -1 is a full group
-static inline int __hcl_find_insertable(uint64_t control) {
-    // TODO: a non simd implementation
-    __m128i c = _mm_cvtsi64_si128(control);
-    uint8_t m = _mm_movemask_epi8(c) & 0xFF;
-
-    // counts n trailing zeros from LSB. 7 - n gives you the index. -1 is a full group
-    return 7 - __builtin_ctz(m);
+static inline uint16_t __hcl_find_insertable(uint8_t *control) {
+    __m128i c = _mm_load_si128((__m128i *)control);
+    return (uint16_t)_mm_movemask_epi8(c);
 }
 
-static inline int __hcl_find_eq(uint8_t lower, uint64_t control) {
-    __m128i l = _mm_set1_epi8(lower);
-    __m128i c = _mm_cvtsi64_si128(control);
+static inline uint16_t __hcl_find_eq(uint8_t h2, uint8_t *control) {
+    __m128i l = _mm_set1_epi8(h2);
+    __m128i c = _mm_load_si128((__m128i *)control);
     __m128i cmp = _mm_cmpeq_epi8(l, c);
-
-    // TODO: probe until you hit an empty slot
-    return (uint8_t)_mm_movemask_epi8(cmp) & 0xFF;
+    return (uint16_t)_mm_movemask_epi8(cmp);
 }
 
-#define hcl_define_map_alias(K, V, name)                                                \
-    typedef struct {                                                                    \
-        K key;                                                                          \
-        V value;                                                                        \
-    } hcl_pair_##name;                                                                  \
-                                                                                        \
-    typedef struct {                                                                    \
-        size_t mask;        /* cap - 1, used more, saves ops */                         \
-        size_t len;         /* full slots */                                            \
-        size_t growth_left; /* load_factor of cap, counts tombstones, decs on insert */ \
-        bool (*eq)(const K *, const K *);                                               \
-        uint64_t (*hash)(const K *);                                                    \
-        hcl_pair_##name *slots; /* backing array */                                     \
-        uint8_t *control;       /* control cap + 16, to avoid wrapping */               \
-    } hcl_map_##name;                                                                   \
-                                                                                        \
-    static inline hcl_map_##name *hcl_map_##name##_initc(                               \
-        hcl_arena *arena,                                                               \
-        uint64_t (*hash)(const K *),                                                    \
-        bool (*eq)(const K *, const K *),                                               \
-        size_t count) {                                                                 \
-                                                                                        \
-        assert(count >= 16 && HCL_IS_POWER2(count));                                    \
-                                                                                        \
-        /* pick the larger alignment */                                                 \
-        size_t pa = alignof(hcl_pair_##name);                                           \
-        size_t ma = alignof(hcl_map_##name);                                            \
-        size_t alignment = pa > ma ? pa : ma;                                           \
-                                                                                        \
-        /* slots * should be aligned too! */                                            \
-        size_t slots_off = (sizeof(hcl_map_##name) + pa - 1) & ~(pa - 1);               \
-        size_t slot_bytes = count * sizeof(hcl_pair_##name);                            \
-        size_t ctrl_off = slots_off + slots_bytes;                                      \
-        size_t ctrl_bytes = count + 16;                                                 \
-        size_t total_size = sizeof(hcl_map_##name) + ctrl_bytes + slot_bytes;           \
-        void *mem = hcl_alloc_align(arena, total_size, alignment);                      \
-        hcl_map_##name *map = (hcl_map_##name *)mem;                                    \
-                                                                                        \
-        map->mask = count - 1;                                                          \
-        map->len = 0;                                                                   \
-        map->growth_left = HCL_LOAD_FACTOR * (map->mask + 1);                           \
-        map->hash = hash;                                                               \
-        map->eq = eq;                                                                   \
-                                                                                        \
-        size_t header_off = sizeof(hcl_map_##name);                                     \
-        map->slots = (hcl_pair_##name *)((char *)mem + slots_off);                      \
-        map->control = (uint8_t *)((char *)mem + ctrl_off);                             \
-                                                                                        \
-        memset(map->control, HCL_EMPTY, ctrl_bytes);                                    \
-        return map;                                                                     \
-    }                                                                                   \
-                                                                                        \
-    hcl_map_insert_##name(hcl_map_##name *map, K key, V value) {                        \
-        uint64_t h = map->hash(K);                                                      \
-                                                                                        \
-        /* upper: 57 bits, lower: 7 bits */                                             \
-        uint64_t upper = h >> 7;                                                        \
-        uint8_t lower = h & 0x7F;                                                       \
-                                                                                        \
-        size_t ogindex = upper % map->cap;                                              \
-        size_t probe = 0;                                                               \
-                                                                                        \
-        hcl_group_##name group;                                                         \
-        size_t group_index;                                                             \
-        size_t slot_index;                                                              \
-                                                                                        \
-        do {                                                                            \
-            /* probe by triangular numbers, better for cap in form 2^n */               \
-            group_index = ogindex + (probe) * (probe + 1) / 2;                          \
-            group_index %= map->cap;                                                    \
-            probe++;                                                                    \
-                                                                                        \
-            group = map->groups->data[group_index];                                     \
-            slot_index = __hcl_find_insertable(group.control);                          \
-        } while (slot_index == -1); /* probe until we find an index */                  \
-                                                                                        \
-        hcl_pair_##name p = {                                                           \
-            .key = key,                                                                 \
-            .value = value,                                                             \
-        };                                                                              \
-                                                                                        \
-        /* set the value, set the control byte */                                       \
-        group.slots[slot_index] = p;                                                    \
-        ((uint8_t *)(group.control[slot_index])) = lower;                               \
-    }                                                                                   \
-                                                                                        \
-    hcl_map_get_##name(hcl_map_##name *map, K key) {                                    \
+#define HCL_GROUP_SIZE 16
+
+#define hcl_define_map_alias(K, V, name)                                                 \
+    typedef struct {                                                                     \
+        K key;                                                                           \
+        V value;                                                                         \
+    } hcl_pair_##name;                                                                   \
+                                                                                         \
+    typedef struct {                                                                     \
+        size_t mask;        /* cap - 1, used more, saves ops */                          \
+        size_t len;         /* full slots */                                             \
+        size_t growth_left; /* load_factor of cap, counts tombstones, decs on insert */  \
+        bool (*eq)(const K *, const K *);                                                \
+        uint64_t (*hash)(const K *);                                                     \
+        hcl_pair_##name *slots; /* backing array */                                      \
+        uint8_t *control;       /* control cap + 16, to avoid wrapping */                \
+    } hcl_map_##name;                                                                    \
+                                                                                         \
+    static inline hcl_map_##name *hcl_map_##name##_initc(                                \
+        hcl_arena *arena,                                                                \
+        uint64_t (*hash)(const K *),                                                     \
+        bool (*eq)(const K *, const K *),                                                \
+        size_t count) {                                                                  \
+                                                                                         \
+        assert(count >= HCL_GROUP_SIZE && HCL_IS_POWER2(count));                         \
+                                                                                         \
+        /* pick the larger alignment */                                                  \
+        size_t pa = alignof(hcl_pair_##name);                                            \
+        size_t ma = alignof(hcl_map_##name);                                             \
+        size_t alignment = pa > ma ? pa : ma;                                            \
+                                                                                         \
+        /* slots * should be aligned too! */                                             \
+        size_t slots_off = (sizeof(hcl_map_##name) + pa - 1) & ~(pa - 1);                \
+        size_t slot_bytes = count * sizeof(hcl_pair_##name);                             \
+        size_t ctrl_off = slots_off + slots_bytes;                                       \
+        size_t ctrl_bytes = count + HCL_GROUP_SIZE;                                      \
+        size_t total_size = sizeof(hcl_map_##name) + ctrl_bytes + slot_bytes;            \
+        void *mem = hcl_alloc_align(arena, total_size, alignment);                       \
+        hcl_map_##name *map = (hcl_map_##name *)mem;                                     \
+                                                                                         \
+        map->mask = count - 1;                                                           \
+        map->len = 0;                                                                    \
+        map->growth_left = HCL_LOAD_FACTOR * (map->mask + 1);                            \
+        map->hash = hash;                                                                \
+        map->eq = eq;                                                                    \
+                                                                                         \
+        size_t header_off = sizeof(hcl_map_##name);                                      \
+        map->slots = (hcl_pair_##name *)((char *)mem + slots_off);                       \
+        map->control = (uint8_t *)((char *)mem + ctrl_off);                              \
+                                                                                         \
+        memset(map->control, HCL_EMPTY, ctrl_bytes);                                     \
+        return map;                                                                      \
+    }                                                                                    \
+                                                                                         \
+    hcl_map_insert_##name(hcl_map_##name *map, K key, V value) {                         \
+        uint64_t h = map->hash(key);                                                     \
+        uint64_t h1 = h >> 7;                                                            \
+        uint8_t h2 = h & 0x7F;                                                           \
+                                                                                         \
+        size_t pos = h1 & map->mask;                                                     \
+        size_t probe = 0;                                                                \
+        size_t target = SIZE_MAX;                                                        \
+                                                                                         \
+        for (;;) {                                                                       \
+            const uint8_t *ctrl = map->control + pos;                                    \
+            uint16_t m = __hcl_find_eq(h2, ctrl);                                        \
+                                                                                         \
+            /* two cases, we find that the key already exists, or we insert a new one */ \
+            while (m) { /* we found the same h2 hash */                                  \
+                size_t i = (pos + __builtin_ctz(m)) & map->mask;                         \
+                if (map->eq(&map->slots[i].key, &key)) {                                 \
+                    /* we found the same key! */                                         \
+                    map->slots[i].value = value;                                         \
+                    return;                                                              \
+                }                                                                        \
+                /* clears the bit we just checked */                                     \
+                m &= m - 1;                                                              \
+            }                                                                            \
+                                                                                         \
+            /* otherwise, we try to find an empty slot */                                \
+            if (target == SIZE_MAX) {                                                    \
+                uint16_t ins = __hcl_find_insertable(ctrl);                              \
+                                                                                         \
+                /* makes sure its not zero */                                            \
+                if (ins)                                                                 \
+                    target = (pos + __builtin_ctz(ins)) & map->mask;                     \
+            }                                                                            \
+                                                                                         \
+            /* if we find an empty block, we can be confident the key doesnt exist */    \
+            if (__hcl_find_eq(HCL_EMPTY, ctrl))                                          \
+                break;                                                                   \
+                                                                                         \
+            /* quadratic probing */                                                      \
+            probe += HCL_GROUP_SIZE;                                                     \
+            pos = (pos + probe) & map->mask;                                             \
+        }                                                                                \
+                                                                                         \
+        /* key doesn't already exist */                                                  \
+        uint8_t old = map->control[target];                                              \
+        if (map->growth_left = 0 && old == HCL_EMPTY) {                                  \
+            /* resize, rehash, and find a new target */                                  \
+        }                                                                                \
+                                                                                         \
+        map->slots[i] = (hcl_pair_##name){                                               \
+            .key = key,                                                                  \
+            .value = value,                                                              \
+        };                                                                               \
+                                                                                         \
+        map->control[target] = h2;                                                       \
+        if (target < 16)                                                                 \
+            /* mirror lower bits */                                                      \
+            /* not off by one since its zero indexed! */                                 \
+            map->control[map->mask + target] = h2;                                       \
+                                                                                         \
+        /* reuse deleted ones */                                                         \
+        if (old == HCL_EMPTY)                                                            \
+            map->growth_left--;                                                          \
+                                                                                         \
+        map->len++;                                                                      \
+    }                                                                                    \
+                                                                                         \
+    hcl_map_get_##name(hcl_map_##name *map, K key) {                                     \
     }
 
 #endif
