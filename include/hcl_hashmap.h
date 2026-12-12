@@ -1,6 +1,7 @@
 #ifndef HCL_HASHMAP
 #define HCL_HASHMAP
 
+#include <emmintrin.h>
 #define u8 uint8_t
 #define u32 uint32_t
 #define u64 uint64_t
@@ -334,50 +335,93 @@ static inline u64 hcl_hash(void *in, size_t len) {
         return __hcl_hash_large(in, len);
 }
 
-#define hcl_empty 0b10000000
-#define hcl_deleted 0b11111110
+#define HCL_EMPTY 0b10000000
+#define HCL_DELETED 0b11111110
 
-#define hcl_define_hashmap_alias(K, V, name)                                          \
-    typedef struct {                                                                  \
-        K key;                                                                        \
-        V value;                                                                      \
-    } hcl_hm_pair_##name;                                                             \
-                                                                                      \
-    typedef struct {                                                                  \
-        hcl_hm_pair_##name slots[8];                                                  \
-        uint64_t control                                                              \
-    } hcl_hm_group_##name;                                                            \
-                                                                                      \
-    hcl_define_da_alias(hcl_hm_group_##name, hm_group_##name)                         \
-                                                                                      \
-        typedef struct {                                                              \
-        size_t len;                                                                   \
-        size_t cap;                                                                   \
-        uint64_t (*hash)(K);                                                          \
-        hcl_da_hm_group_##name groups;                                                \
-    } hcl_hashmap_##name                                                              \
-                                                                                      \
-    hcl_hashmap_##name##_initc(hcl_arena *arena, uint64_t (*hash)(K), size_t count) { \
-        hcl_hashmap_##name *hashmap = (hcl_hashmap_##name *)hcl_alloc_align(          \
-            arena,                                                                    \
-            sizeof(hcl_hashmap_##name),                                               \
-            alignof(hcl_hashmap_##name));                                             \
-                                                                                      \
-        hashmap->groups = hcl_da_hm_group_##name##_initc(arena, count);               \
-        hashmap->len = 0;                                                             \
-        hashmap->cap = count;                                                         \
-        hashmap->hash = hash;                                                         \
-        return hashmap;                                                               \
-    }                                                                                 \
-                                                                                      \
-    hcl_hashmap_insert_##name(hcl_hashmap_##name map, K key, V value) {               \
-        uint64_t h = map->hash(K);                                                    \
-        uint64_t upper = h >> 7;                                                      \
-        char lower = h & 0b1111111;                                                   \
-        size_t index = upper % hash->cap;                                             \
+// returns the index of the next empty slot, -1 is a full group
+static inline int __hcl_find_insertable(uint64_t control) {
+    __m128i c = _mm_cvtsi64_si128(control);  // cvt u64 to si128, for vectorization
+    uint8_t m = _mm_movemask_epi8(c) & 0xFF; // get MSB, grab lower 8 bits (upper 8 bits is junk)
+    return 7 - __builtin_ctz(m);             // counts n trailing zeros from LSB. 7 - n gives you the index. -1 is a full group
+}
+
+#define hcl_define_map_alias(K, V, name)                                                         \
+    typedef struct {                                                                             \
+        K key;                                                                                   \
+        V value;                                                                                 \
+    } hcl_pair_##name;                                                                           \
+                                                                                                 \
+    typedef struct {                                                                             \
+        hcl_pair_##name slots[8];                                                                \
+        uint64_t control                                                                         \
+    } hcl_group_##name;                                                                          \
+                                                                                                 \
+    hcl_define_da_alias(hcl_group_##name, group_##name)                                          \
+                                                                                                 \
+        typedef struct {                                                                         \
+        size_t len;                                                                              \
+        size_t cap;                                                                              \
+        /* TODO: i think i need an eq function as well on keys */                                \
+        uint64_t (*hash)(K);                                                                     \
+        hcl_da_group_##name groups;                                                              \
+    } hcl_map_##name;                                                                            \
+                                                                                                 \
+    void __hcl_map_##name##_init_da(hcl_map_##name *map, hcl_arena *arena, size_t count) {       \
+        map->groups = hcl_da_group_##name##_initc(arena, count);                                 \
+        for (int i = 0; i < count; i++) {                                                        \
+            map->data[i] = HCL_EMPTY;                                                            \
+        }                                                                                        \
+    }                                                                                            \
+                                                                                                 \
+    hcl_map_##name hcl_map_##name##_initc(hcl_arena *arena, uint64_t (*hash)(K), size_t count) { \
+        hcl_hashmap_##name *hashmap = (hcl_hashmap_##name *)hcl_alloc_align(                     \
+            arena,                                                                               \
+            sizeof(hcl_hashmap_##name),                                                          \
+            alignof(hcl_hashmap_##name));                                                        \
+                                                                                                 \
+        __hcl_hashmap_##name##_init_da(hashmap, arena, count);                                   \
+        hashmap->len = 0;                                                                        \
+        hashmap->cap = count;                                                                    \
+        hashmap->hash = hash;                                                                    \
+        return hashmap;                                                                          \
+    }                                                                                            \
+                                                                                                 \
+    hcl_map_insert_##name(hcl_map_##name *map, K key, V value) {                                 \
+        uint64_t h = map->hash(K);                                                               \
+        uint64_t upper = h >> 7;                                                                 \
+        uint8_t lower = h & 0b1111111;                                                           \
+                                                                                                 \
+        size_t ogindex = upper % map->cap;                                                       \
+        size_t probe = 0;                                                                        \
+                                                                                                 \
+        hcl_group_##name group;                                                                  \
+        size_t group_index;                                                                      \
+        size_t slot_index;                                                                       \
+                                                                                                 \
+        do {                                                                                     \
+            /* probe by triangular numbers, better for cap in form 2^n */                        \
+            group_index = ogindex + (probe) * (probe + 1) / 2;                                   \
+            group_index %= map->cap;                                                             \
+            probe++;                                                                             \
+                                                                                                 \
+            group = map->groups->data[group_index];                                              \
+            slot_index = __hcl_find_insertable(group.control);                                   \
+        } while (slot_index == -1); /* probe until we find an index */                           \
+                                                                                                 \
+        hcl_pair_##name p = {                                                                    \
+            .key = key,                                                                          \
+            .value = value,                                                                      \
+        };                                                                                       \
+                                                                                                 \
+        group.slots[slot_index] = p;                                                             \
+        ((uint8_t *)(group.control[slot_index])) = lower;                                        \
     }
 
 #endif
+
+// TODO: write a function that checks the control u64 for occupancy for insertion. simd first, iterative fallback.
+// TODO: then write a function that checks for equality on the control. if only one match, return that. if two, compare both with eq
+// it might be worth taking in some function as eq (its like impl hash imple eq!)
 
 // NOTE TO SELF
 // the deleted value in control is to signal whether or not the value inserted has overflowed

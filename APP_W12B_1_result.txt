@@ -1,0 +1,46 @@
+
+asdf, ID# 0,
+has a balance of $-201407.75, 32765 meal blocks,
+and a class rank of 0.
+
+adsf, ID# 0,
+has a balance of $  0.00, 0 meal blocks,
+and a class rank of 0.
+
+asdf, ID# 0,
+has a balance of $  0.00, 0 meal blocks,
+and a class rank of 0.
+ 1  /**
+ 2   * Returns the first "word" (maximal length string of characters not in
+ 3   * {@code separators}) or "separator string" (maximal length string of
+ 4   * characters in {@code separators}) in the given {@code text} starting at
+ 5   * the given {@code position}.
+ 6   *
+ 7   * @param text
+ 8   *            the {@code String} from which to get the word or separator
+ 9   *            string
+10   * @param position
+11   *            the starting index
+12   * @param separators
+13   *            the {@code Set} of separator characters
+14   * @return the first word or separator string found in {@code text} starting
+15   *         at index {@code position}
+16   * @requires 0 <= position < |text|
+17   * @ensures <pre>
+18   * nextWordOrSeparator =
+19   *   text[position, position + |nextWordOrSeparator|)  and
+20   * if entries(text[position, position + 1)) intersection separators = {}
+21   * then
+22   *   entries(nextWordOrSeparator) intersection separators = {}  and
+23   *   (position + |nextWordOrSeparator| = |text|  or
+24   *    entries(text[position, position + |nextWordOrSeparator| + 1))
+25   *      intersection separators /= {})
+26   * else
+27   *   entries(nextWordOrSeparator) is subset of separators  and
+28   *   (position + |nextWordOrSeparator| = |text|  or
+29   *    entries(text[position, position + |nextWordOrSeparator| + 1))
+30   *      is not subset of separators)
+31   * </pre>
+32   */
+33  private static String nextWordOrSeparator(String text, int position,
+34          Set<Character> separators) {...}
