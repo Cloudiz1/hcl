@@ -1,6 +1,8 @@
 #ifndef HCL_INTRINSICS
 #define HCL_INTRINSICS
 
+#define HCL_IS_POWER2(x) ((x) > 0 && (((x) & ((x) - 1)) == 0))
+
 #if defined(_MSC_VER)
     #include <stdlib.h>
     #define bswap64(x) _byteswap_uint64(x)

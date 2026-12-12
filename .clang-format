@@ -3,3 +3,5 @@ IndentPPDirectives: Leave
 IndentWidth: 4
 UseTab: Never
 ColumnLimit: 0
+StatementMacros:
+  - hcl_define_da_alias
