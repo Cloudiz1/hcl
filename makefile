@@ -7,8 +7,8 @@ simd:
 	@mkdir -p build
 	@for f in $$(find $(dir) -name "*.c"); do \
 		out=build/$$(basename $$f .c); \
-		gcc $$f -g -march=native -I include/ -Wall -Werror -o $$out || exit 1; \
-		./$$out || exit 1; \
+		gcc $$f -g -fsanitize=address -fno-omit-frame-pointer -march=native -I include/ -Wall -Werror -o $$out || exit 1; \
+		ASAN_OPTIONS=detect_leaks=0 ./$$out || exit 1; \
 	done
 
 full:
@@ -20,7 +20,7 @@ full:
 		./$$out || exit 1; \
 	done
 
-dir = tests/
+dir = tests
 run:
 	gcc $(dir)/$(f).c -I include/ -Wall -Werror -Wpedantic -o build/$(f)
 	./build/$(f)
