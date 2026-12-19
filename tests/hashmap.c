@@ -47,7 +47,7 @@ void xxhash3() {
 hcl_define_map(int, int, int);
 hcl_hash_eq(int);
 
-void hcl_map() {
+void hcl_map_simple() {
     __hcl_print_test("hcl map");
 
     hcl_arena *arena = hcl_arena_new(1024 * 1024);
@@ -79,10 +79,80 @@ void hcl_map() {
     hcl_arena_free(arena);
 }
 
+typedef struct {
+    char *data;
+    size_t len;
+} String;
+
+uint64_t hash_str(const String *s) {
+    return hcl_hash(s->data, s->len);
+}
+
+bool eq_str(const String *a, const String *b) {
+    if (a->len != b->len)
+        return false;
+
+    for (int i = 0; i < a->len; i++) {
+        if (a->data[i] != b->data[i])
+            return false;
+    }
+
+    return true;
+}
+
+hcl_define_map(String, int, foo);
+
+String create_string(hcl_arena *a, const char *s, size_t len) {
+    char *m = (char *)hcl_alloc(a, len);
+    memcpy(m, s, len);
+    return (String){.data = m, .len = len};
+}
+
+void hcl_map_struct() {
+    __hcl_print_test("hcl map struct");
+
+    hcl_arena *arena = hcl_arena_new(1024 * 1024);
+    hcl_map_foo *map = hcl_map_foo_initc(arena, hash_str, eq_str, 16);
+    String strings[16] = {
+        create_string(arena, "ab", 2),
+        create_string(arena, "bc", 2),
+        create_string(arena, "cd", 2),
+        create_string(arena, "de", 2),
+        create_string(arena, "ef", 2),
+        create_string(arena, "fg", 2),
+        create_string(arena, "gh", 2),
+        create_string(arena, "hi", 2), // omg hi!!
+        create_string(arena, "ij", 2),
+        create_string(arena, "jk", 2),
+        create_string(arena, "kl", 2),
+        create_string(arena, "lm", 2),
+        create_string(arena, "mn", 2),
+        create_string(arena, "no", 2),
+        create_string(arena, "op", 2),
+        create_string(arena, "pq", 2),
+    };
+
+    for (int i = 0; i < 16; i++) {
+        hcl_map_insert_foo(map, strings[i], i * i);
+    }
+
+    for (int i = 0; i < 16; i++) {
+        int v;
+        hcl_map_get_foo(map, strings[i], &v);
+        if (v != i * i) {
+            __hcl_fail();
+			exit(-1);
+		}
+    }
+
+	__hcl_pass();
+}
+
 int main(void) {
     hcl_test("hash function");
     xxhash3();
 
     hcl_test("hashmap");
-    hcl_map();
+    hcl_map_simple();
+    hcl_map_struct();
 }
