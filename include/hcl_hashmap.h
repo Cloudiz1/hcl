@@ -366,6 +366,10 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
 
 #define HCL_GROUP_SIZE 16
 
+static inline size_t __hcl_load_limit(size_t cap) {
+    return (size_t)((float)HCL_LOAD_FACTOR * cap);
+}
+
 #define hcl_define_map(K, V, name)                                                                     \
     typedef struct {                                                                                   \
         K key;                                                                                         \
@@ -375,8 +379,8 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
     typedef struct {                                                                                   \
         hcl_arena *arena;                                                                              \
         size_t mask;        /* cap - 1, used more, saves ops */                                        \
-        size_t len;         /* full slots */                                                           \
-        size_t growth_left; /* load_factor of cap, counts tombstones, decs on insert */                \
+        size_t len;         /* live slots */                                                           \
+        size_t growth_left; /* remaining inserts before rehash; tombstones count against it */         \
         bool (*eq)(const K *, const K *);                                                              \
         uint64_t (*hash)(const K *);                                                                   \
         hcl_pair_##name *slots; /* backing array */                                                    \
@@ -408,7 +412,7 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
         map->arena = arena;                                                                            \
         map->mask = count - 1;                                                                         \
         map->len = 0;                                                                                  \
-        map->growth_left = (float)HCL_LOAD_FACTOR * (map->mask + 1);                                   \
+        map->growth_left = __hcl_load_limit(map->mask + 1);                                            \
         map->hash = hash;                                                                              \
         map->eq = eq;                                                                                  \
                                                                                                        \
@@ -449,9 +453,8 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
         }                                                                                              \
     }                                                                                                  \
                                                                                                        \
-    static inline void __hcl_map_resize_##name(hcl_map_##name *map) {                                  \
+    static inline void __hcl_map_rehash_##name(hcl_map_##name *map, size_t ncap) {                     \
         size_t old_cap = map->mask + 1;                                                                \
-        size_t ncap = 2 * old_cap;                                                                     \
                                                                                                        \
         size_t control_bytes = ncap + HCL_GROUP_SIZE;                                                  \
         uint8_t *old_control = map->control;                                                           \
@@ -463,7 +466,7 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
         hcl_pair_##name *new_slots = hcl_alloc(map->arena, slot_bytes);                                \
                                                                                                        \
         map->mask = ncap - 1;                                                                          \
-        map->growth_left = (float)HCL_LOAD_FACTOR * ncap - map->len;                                   \
+        map->growth_left = __hcl_load_limit(ncap) - map->len;                                          \
         map->control = new_control;                                                                    \
         map->slots = new_slots;                                                                        \
                                                                                                        \
@@ -523,16 +526,20 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
         }                                                                                              \
                                                                                                        \
         /* key doesn't already exist */                                                                \
-        uint8_t old = map->control[target];                                                            \
-        if ((map->growth_left == 0) && (old == HCL_EMPTY)) {                                           \
-            /* resize, find new target, insert */                                                      \
-            __hcl_map_resize_##name(map);                                                              \
+        if (map->growth_left == 0) {                                                                   \
+            /* rehash: same cap if live entries fit (purges tombstones), otherwise grow */             \
+            size_t cap = map->mask + 1;                                                                \
+            size_t ncap = cap;                                                                         \
+            if (map->len + 1 > __hcl_load_limit(cap))                                                  \
+                ncap = cap * 2;                                                                        \
+            __hcl_map_rehash_##name(map, ncap);                                                        \
             __hcl_map_insert_fast_##name(map, key, value);                                             \
             map->growth_left--;                                                                        \
             map->len++;                                                                                \
             return;                                                                                    \
         }                                                                                              \
                                                                                                        \
+        uint8_t old = map->control[target];                                                            \
         /* just insert */                                                                              \
         map->slots[target] = (hcl_pair_##name){                                                        \
             .key = key,                                                                                \
@@ -552,8 +559,8 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
         map->len++;                                                                                    \
     }                                                                                                  \
                                                                                                        \
-    bool hcl_map_get_##name(hcl_map_##name *map, K key, V *value) {                                    \
-        uint64_t h = map->hash(&key);                                                                  \
+    static inline size_t __hcl_map_find_slot_##name(hcl_map_##name *map, const K *key) {              \
+        uint64_t h = map->hash(key);                                                                   \
         uint64_t h1 = h >> 7;                                                                          \
         uint8_t h2 = h & 0x7F;                                                                         \
                                                                                                        \
@@ -567,14 +574,12 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
             /* resolve collisions */                                                                   \
             while (m) {                                                                                \
                 size_t i = (pos + __builtin_ctz(m)) & map->mask;                                       \
-                if (map->eq(&map->slots[i].key, &key)) {                                               \
-                    *value = map->slots[i].value;                                                      \
-                    return true;                                                                       \
-                }                                                                                      \
+                if (map->eq(&map->slots[i].key, key))                                                  \
+                    return i;                                                                          \
                 m &= m - 1;                                                                            \
             }                                                                                          \
                                                                                                        \
-            /* if you didnt find the key, and you find an empty, it is not in the map */               \
+            /* if we found an empty, the key is not in the map */                                      \
             if (__hcl_find_eq(HCL_EMPTY, ctrl))                                                        \
                 break;                                                                                 \
                                                                                                        \
@@ -582,7 +587,35 @@ static inline size_t __hcl_add_probe(size_t pos, size_t *probe, size_t mask) {
             pos = __hcl_add_probe(pos, &probe, map->mask);                                             \
         }                                                                                              \
                                                                                                        \
-        return false;                                                                                  \
+        return SIZE_MAX;                                                                               \
+    }                                                                                                  \
+                                                                                                       \
+    bool hcl_map_get_##name(hcl_map_##name *map, K key, V *value) {                                    \
+        size_t i = __hcl_map_find_slot_##name(map, &key);                                              \
+        if (i == SIZE_MAX)                                                                             \
+            return false;                                                                              \
+        *value = map->slots[i].value;                                                                  \
+        return true;                                                                                   \
+    }                                                                                                  \
+                                                                                                       \
+    static inline bool hcl_map_delete_##name(hcl_map_##name *map, K key) {                             \
+        size_t i = __hcl_map_find_slot_##name(map, &key);                                              \
+        if (i == SIZE_MAX)                                                                             \
+            return false;                                                                              \
+                                                                                                       \
+        map->control[i] = HCL_DELETED;                                                                 \
+        if (i < HCL_GROUP_SIZE)                                                                        \
+            map->control[map->mask + 1 + i] = HCL_DELETED;                                             \
+                                                                                                       \
+        map->len--;                                                                                    \
+        return true;                                                                                   \
+    }                                                                                                  \
+                                                                                                       \
+    static inline void hcl_map_clear_##name(hcl_map_##name *map) {                                     \
+        size_t cap = map->mask + 1;                                                                    \
+        memset(map->control, HCL_EMPTY, cap + HCL_GROUP_SIZE);                                         \
+        map->len = 0;                                                                                  \
+        map->growth_left = __hcl_load_limit(cap);                                                      \
     }
 
 #define __hcl_debug_int(map)                                                          \

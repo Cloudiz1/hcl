@@ -75,6 +75,94 @@ void hcl_map_simple() {
         }
     }
 
+    // delete half the keys, then verify the rest survived
+    for (int i = 0; i < 32; i += 2) {
+        if (!hcl_map_delete_int(map, i)) {
+            __hcl_fail();
+            fprintf(stderr, "    could not delete key: %d.\n", i);
+            exit(-1);
+        }
+
+        if (hcl_map_delete_int(map, i)) {
+            __hcl_fail();
+            fprintf(stderr, "    deleted key twice: %d.\n", i);
+            exit(-1);
+        }
+    }
+
+    if (hcl_map_delete_int(map, 999)) {
+        __hcl_fail();
+        fprintf(stderr, "    deleted missing key: 999.\n");
+        exit(-1);
+    }
+
+    for (int i = 0; i < 32; i++) {
+        int v;
+        bool found = hcl_map_get_int(map, i, &v);
+
+        if (i % 2 == 0) {
+            if (found) {
+                __hcl_fail();
+                fprintf(stderr, "    found deleted key: %d.\n", i);
+                exit(-1);
+            }
+        } else if (!found || v != i) {
+            __hcl_fail();
+            fprintf(stderr, "    lost remaining key: %d.\n", i);
+            exit(-1);
+        }
+    }
+
+    // reinsert deleted keys and update their values
+    for (int i = 0; i < 32; i += 2) {
+        hcl_map_insert_int(map, i, i * 10);
+    }
+
+    for (int i = 0; i < 32; i++) {
+        int v;
+        int expected = i % 2 == 0 ? i * 10 : i;
+
+        if (!hcl_map_get_int(map, i, &v) || v != expected) {
+            __hcl_fail();
+            fprintf(stderr, "    bad value after reinsert for key: %d.\n", i);
+            exit(-1);
+        }
+    }
+
+    // clear and verify nothing remains
+    hcl_map_clear_int(map);
+
+    if (map->len != 0) {
+        __hcl_fail();
+        fprintf(stderr, "    clear left len = %zu.\n", map->len);
+        exit(-1);
+    }
+
+    for (int i = 0; i < 32; i++) {
+        int v;
+
+        if (hcl_map_get_int(map, i, &v)) {
+            __hcl_fail();
+            fprintf(stderr, "    found key after clear: %d.\n", i);
+            exit(-1);
+        }
+    }
+
+    if (hcl_map_delete_int(map, 0)) {
+        __hcl_fail();
+        fprintf(stderr, "    deleted key from cleared map.\n");
+        exit(-1);
+    }
+
+    // map is still usable after clear
+    hcl_map_insert_int(map, 7, 70);
+    int v;
+    if (!hcl_map_get_int(map, 7, &v) || v != 70) {
+        __hcl_fail();
+        fprintf(stderr, "    could not insert after clear.\n");
+        exit(-1);
+    }
+
     __hcl_pass();
     hcl_arena_free(arena);
 }
@@ -145,7 +233,77 @@ void hcl_map_struct() {
 		}
     }
 
+    // delete a couple of string keys and verify they are gone
+    for (int i = 3; i <= 9; i += 6) {
+        if (!hcl_map_delete_foo(map, strings[i])) {
+            __hcl_fail();
+            fprintf(stderr, "    could not delete string key: %d.\n", i);
+            exit(-1);
+        }
+
+        if (hcl_map_delete_foo(map, strings[i])) {
+            __hcl_fail();
+            fprintf(stderr, "    deleted string key twice: %d.\n", i);
+            exit(-1);
+        }
+    }
+
+    for (int i = 0; i < 16; i++) {
+        int v;
+        bool found = hcl_map_get_foo(map, strings[i], &v);
+
+        if (i == 3 || i == 9) {
+            if (found) {
+                __hcl_fail();
+                fprintf(stderr, "    found deleted string key: %d.\n", i);
+                exit(-1);
+            }
+        } else if (!found || v != i * i) {
+            __hcl_fail();
+            fprintf(stderr, "    lost remaining string key: %d.\n", i);
+            exit(-1);
+        }
+    }
+
+    // reinsert deleted string keys
+    hcl_map_insert_foo(map, strings[3], 300);
+    hcl_map_insert_foo(map, strings[9], 900);
+
+    int v;
+    if (!hcl_map_get_foo(map, strings[3], &v) || v != 300 ||
+        !hcl_map_get_foo(map, strings[9], &v) || v != 900) {
+        __hcl_fail();
+        fprintf(stderr, "    bad value after string reinsert.\n");
+        exit(-1);
+    }
+
+    // clear and verify nothing remains
+    hcl_map_clear_foo(map);
+
+    if (map->len != 0) {
+        __hcl_fail();
+        fprintf(stderr, "    clear left len = %zu.\n", map->len);
+        exit(-1);
+    }
+
+    for (int i = 0; i < 16; i++) {
+        if (hcl_map_get_foo(map, strings[i], &v)) {
+            __hcl_fail();
+            fprintf(stderr, "    found string key after clear: %d.\n", i);
+            exit(-1);
+        }
+    }
+
+    // map is still usable after clear
+    hcl_map_insert_foo(map, strings[0], 42);
+    if (!hcl_map_get_foo(map, strings[0], &v) || v != 42) {
+        __hcl_fail();
+        fprintf(stderr, "    could not insert string after clear.\n");
+        exit(-1);
+    }
+
 	__hcl_pass();
+    hcl_arena_free(arena);
 }
 
 int main(void) {

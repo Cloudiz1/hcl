@@ -1,4 +1,4 @@
-.PHONY: run clean
+.PHONY: run clean bench
 all: simd
 
 simd:
@@ -19,6 +19,16 @@ full:
 		gcc $$f -g -I include/ -Wall -Werror -o $$out || exit 1; \
 		./$$out || exit 1; \
 	done
+
+CXX ?= g++
+BENCH_CFLAGS ?= -O3 -march=native -DNDEBUG -Wall -Wextra -Wno-sign-compare
+BENCH_CXXFLAGS ?= -O3 -march=native -DNDEBUG -Wall -Wextra -Wno-sign-compare
+
+bench:
+	@mkdir -p build
+	gcc -c bench/hcl_map_wrapper.c $(BENCH_CFLAGS) -I include/ -I bench -o build/hcl_map_wrapper.o
+	$(CXX) bench/hashmap_bench.cpp build/hcl_map_wrapper.o $(BENCH_CXXFLAGS) -I include/ -I bench -o build/hashmap_bench
+	./build/hashmap_bench
 
 dir = tests
 run:
