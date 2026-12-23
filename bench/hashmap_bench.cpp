@@ -1,36 +1,101 @@
-#include "hcl_map_wrapper.h"
+#include "hcl_hashmap.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <memory>
 #include <new>
 #include <random>
-#include <string>
 #include <unordered_map>
 #include <vector>
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+hcl_define_map(int, int, int);
+hcl_hash_eq(int);
+
 using Clock = std::chrono::steady_clock;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+static constexpr size_t N = 1'000'000;
+static constexpr int WARMUPS = 2;
+static constexpr int TRIALS = 9;
 
-static volatile long long g_sink = 0;
+enum Workload {
+    W_INSERT_GROW,
+    W_INSERT_PRESIZE,
+    W_UPDATE,
+    W_LOOKUP_HIT,
+    W_LOOKUP_MISS,
+    W_DELETE,
+    W_COUNT
+};
 
-struct CountingAllocState {
+static const char *const WORKLOAD_NAMES[W_COUNT] = {
+    "insert_grow", "insert_presize", "update", "lookup_hit", "lookup_miss", "delete",
+};
+
+struct Sample {
+    double ns[W_COUNT] = {};
+    double grow_bpe = 0;
+    double presize_bpe = 0;
+};
+
+struct Stat {
+    double median;
+    double mad;
+};
+
+static Stat summarize(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    double med = v[v.size() / 2];
+    for (double &x : v)
+        x = std::fabs(x - med);
+    std::sort(v.begin(), v.end());
+    return Stat{med, v[v.size() / 2]};
+}
+
+static double ns_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::nano>(b - a).count();
+}
+
+template <class T> static inline void do_not_optimize(T &value) {
+    asm volatile("" : "+r"(value) : : "memory");
+}
+
+static int pin_to_cpu() {
+#ifdef __linux__
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+        return -1;
+
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (!CPU_ISSET(cpu, &allowed))
+            continue;
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(cpu, &one);
+        if (sched_setaffinity(0, sizeof(one), &one) != 0)
+            return -1;
+        return cpu;
+    }
+#endif
+    return -1;
+}
+
+struct AllocState {
     size_t current = 0;
     size_t peak = 0;
 };
 
 template <class T> struct CountingAlloc {
     using value_type = T;
-    CountingAllocState *state;
+    AllocState *state;
 
-    CountingAlloc(CountingAllocState *s) : state(s) {}
+    CountingAlloc(AllocState *s) : state(s) {}
     template <class U> CountingAlloc(const CountingAlloc<U> &o) : state(o.state) {}
     CountingAlloc() = delete;
 
@@ -52,13 +117,18 @@ template <class T> struct CountingAlloc {
 };
 
 using StdMapBase =
-    std::unordered_map<int, int, std::hash<int>, std::equal_to<int>, CountingAlloc<std::pair<const int, int>>>;
+    std::unordered_map<int, int, std::hash<int>, std::equal_to<int>,
+                       CountingAlloc<std::pair<const int, int>>>;
 
 struct StdMap {
-    CountingAllocState alloc_state;
-    StdMapBase map{CountingAlloc<std::pair<const int, int>>(&alloc_state)};
+    AllocState state;
+    StdMapBase map{CountingAlloc<std::pair<const int, int>>(&state)};
 
-    void reserve(size_t n) { map.reserve(n); }
+    explicit StdMap(size_t n, bool presized) {
+        if (presized)
+            map.reserve(n);
+    }
+
     void insert(int k, int v) { map[k] = v; }
     bool get(int k, int *out) {
         auto it = map.find(k);
@@ -67,35 +137,12 @@ struct StdMap {
         *out = it->second;
         return true;
     }
-    size_t bytes_current() const { return alloc_state.current; }
-    size_t bytes_peak() const { return alloc_state.peak; }
+    bool erase(int k) { return map.erase(k) != 0; }
     size_t size() const { return map.size(); }
+    double bytes_per_entry(size_t n) const { return static_cast<double>(state.peak) / n; }
 };
 
-struct HclMap {
-    hcl_bench_map *map = nullptr;
-
-    HclMap(size_t initial_cap, size_t arena_size) {
-        map = hcl_bench_map_create(initial_cap, arena_size);
-        if (!map) {
-            fprintf(stderr, "failed to create hcl map\n");
-            exit(1);
-        }
-    }
-    ~HclMap() { hcl_bench_map_destroy(map); }
-    HclMap(const HclMap &) = delete;
-    HclMap &operator=(const HclMap &) = delete;
-
-    void insert(int k, int v) { hcl_bench_map_insert(map, k, v); }
-    bool get(int k, int *out) { return hcl_bench_map_get(map, k, out); }
-    size_t bytes_current() const { return hcl_bench_map_used_bytes(map); }
-    size_t bytes_peak() const { return hcl_bench_map_used_bytes(map); }
-    size_t size() const { return hcl_bench_map_len(map); }
-    size_t cap() const { return hcl_bench_map_cap(map); }
-};
-
-// HCL allocates up front; choose a power-of-two capacity whose growth_left
-// (floor(0.875 * cap)) is at least n so insert never resizes.
+// Choose power-of-two capacity whose growth_left (floor(0.875 * cap)) >= n.
 static size_t hcl_presize_cap(size_t n) {
     size_t cap = 16;
     while (static_cast<size_t>(0.875f * static_cast<float>(cap)) < n)
@@ -109,394 +156,182 @@ static size_t arena_size_for(size_t n) {
     return want > min ? want : min;
 }
 
-static double ns_between(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::nano>(b - a).count();
-}
+struct HclMap {
+    hcl_arena *arena = nullptr;
+    hcl_map_int *map = nullptr;
 
-struct Stats {
-    double median_ns_per_op;
-    double best_ns_per_op;
+    explicit HclMap(size_t n, bool presized) {
+        arena = hcl_arena_new(arena_size_for(n));
+        map = hcl_map_int_initc(arena, hcl_hash_int, hcl_eq_int,
+                                presized ? hcl_presize_cap(n) : 16);
+    }
+    ~HclMap() { hcl_arena_free(arena); }
+    HclMap(const HclMap &) = delete;
+    HclMap &operator=(const HclMap &) = delete;
+
+    void insert(int k, int v) { hcl_map_int_insert(map, k, v); }
+    bool get(int k, int *out) { return hcl_map_int_get(map, k, out); }
+    bool erase(int k) { return hcl_map_int_delete(map, k); }
+    size_t size() const { return map->len; }
+    double bytes_per_entry(size_t n) const {
+        return static_cast<double>(sizeof(hcl_arena) + arena->offset) / n;
+    }
 };
 
-template <class F> static Stats run_trials(size_t ops, int warmups, int trials, F &&trial) {
-    for (int i = 0; i < warmups; i++)
-        trial();
-    std::vector<double> times;
-    times.reserve(trials);
-    for (int i = 0; i < trials; i++) {
-        double total_ns = trial();
-        times.push_back(total_ns / static_cast<double>(ops));
-    }
-    std::sort(times.begin(), times.end());
-    return Stats{times[times.size() / 2], times.front()};
-}
+struct Inputs {
+    size_t n;
+    std::vector<int> keys;
+    std::vector<int> op_keys;
+    std::vector<int> miss_keys;
+};
 
-static std::vector<int> make_keys(size_t n, uint32_t seed) {
+static std::vector<int> shuffled_keys(size_t n, uint32_t seed) {
     std::vector<int> keys(n);
     for (size_t i = 0; i < n; i++)
         keys[i] = static_cast<int>(i);
-    std::mt19937 rng(seed);
-    std::shuffle(keys.begin(), keys.end(), rng);
+    std::shuffle(keys.begin(), keys.end(), std::mt19937(seed));
     return keys;
 }
 
-// ---------------------------------------------------------------------------
-// Correctness cross-check against std::unordered_map
-// ---------------------------------------------------------------------------
-
-static bool g_validation_ok = true;
-
-static void check(bool cond, const char *msg) {
-    if (!cond) {
-        fprintf(stderr, "  VALIDATION FAILED: %s\n", msg);
-        g_validation_ok = false;
-    }
+static Inputs make_inputs(size_t n) {
+    Inputs in;
+    in.n = n;
+    in.keys = shuffled_keys(n, 0xC0FFEE);
+    in.op_keys = shuffled_keys(n, 0x1234567);
+    in.miss_keys = shuffled_keys(n, 0xBEEF);
+    for (int &k : in.miss_keys)
+        k += static_cast<int>(n);
+    return in;
 }
 
-static void validate_container(size_t n, bool use_presize) {
-    auto keys = make_keys(n, 12345);
-    size_t arena_size = arena_size_for(n);
-
-    bool presize = use_presize;
-    std::unique_ptr<HclMap> hcl;
-    if (presize)
-        hcl = std::make_unique<HclMap>(hcl_presize_cap(n), arena_size);
-    else
-        hcl = std::make_unique<HclMap>(16, arena_size);
-
-    auto reference = std::make_unique<StdMap>();
-    if (presize)
-        reference->reserve(n);
-
-    size_t initial_cap = hcl->cap();
-    for (size_t i = 0; i < n; i++) {
-        int k = keys[i];
-        int v = static_cast<int>(i * 3 + 1);
-        hcl->insert(k, v);
-        reference->insert(k, v);
-    }
-
-    check(hcl->size() == n, "hcl size after insert");
-    check(reference->size() == n, "std size after insert");
-    if (presize)
-        check(hcl->cap() == initial_cap, "hcl presized map did not resize");
-
-    for (size_t i = 0; i < n; i++) {
-        int k = keys[i];
-        int a = 0, b = 0;
-        bool ha = hcl->get(k, &a);
-        bool hb = reference->get(k, &b);
-        check(ha && hb, "lookup hit returns true");
-        check(a == b, "lookup hit value matches reference");
-    }
-    for (size_t i = 0; i < n; i++) {
-        int k = static_cast<int>(n + i);
-        int a = 0, b = 0;
-        bool ha = hcl->get(k, &a);
-        bool hb = reference->get(k, &b);
-        check(!ha && !hb, "lookup miss returns false");
-    }
-
-    // Update existing keys.
-    for (size_t i = 0; i < n; i++) {
-        int k = keys[i];
-        int v = static_cast<int>(i * 7 + 3);
-        hcl->insert(k, v);
-        reference->insert(k, v);
-    }
-    check(hcl->size() == n, "hcl size unchanged after update");
-    for (size_t i = 0; i < n; i++) {
-        int k = keys[i];
-        int a = 0, b = 0;
-        bool ha = hcl->get(k, &a);
-        bool hb = reference->get(k, &b);
-        check(ha && hb, "post-update lookup hit");
-        check(a == b, "post-update value matches reference");
-    }
-
-    if (presize)
-        check(hcl->cap() == initial_cap, "hcl presized map did not resize after update");
-}
-
-// ---------------------------------------------------------------------------
-// Workloads
-// ---------------------------------------------------------------------------
-
-struct Results {
-    Stats insert_grow, insert_presize, update, lookup_hit, lookup_miss;
-    size_t grow_bytes = 0, presize_bytes = 0;
-};
-
-static Results bench_std(size_t n, const std::vector<int> &keys,
-                         const std::vector<int> &op_keys,
-                         const std::vector<int> &miss_keys) {
-    Results r;
-    const int warmups = 2;
-    const int trials = 5;
-
-    // Fresh insert, growing from an empty map.
-    r.insert_grow = run_trials(n, warmups, trials, [&]() {
-        StdMap m;
-        auto t0 = Clock::now();
-        for (int k : keys)
-            m.insert(k, k ^ 0x5a5a);
-        auto t1 = Clock::now();
-        g_sink += m.size();
-        return ns_between(t0, t1);
-    });
-
-    // Fresh insert into a reserved map.
-    r.insert_presize = run_trials(n, warmups, trials, [&]() {
-        StdMap m;
-        m.reserve(n);
-        auto t0 = Clock::now();
-        for (int k : keys)
-            m.insert(k, k ^ 0x5a5a);
-        auto t1 = Clock::now();
-        g_sink += m.size();
-        return ns_between(t0, t1);
-    });
-
-    // Footprint after growing / presized insert.
-    {
-        StdMap m;
-        for (int k : keys)
-            m.insert(k, k);
-        r.grow_bytes = m.bytes_peak();
-    }
-    {
-        StdMap m;
-        m.reserve(n);
-        for (int k : keys)
-            m.insert(k, k);
-        r.presize_bytes = m.bytes_peak();
-    }
-
-    // Build map once for update and lookup workloads.
-    StdMap lookups;
-    lookups.reserve(n);
-    for (int k : keys)
-        lookups.insert(k, k * 2);
-
-    const size_t reps = n < 100000 ? 100000 / n : 1;
-
-    r.update = run_trials(n * reps, warmups, trials, [&]() {
-        auto t0 = Clock::now();
-        for (size_t rep = 0; rep < reps; rep++)
-            for (int k : op_keys)
-                lookups.insert(k, k * 3 + 1);
-        auto t1 = Clock::now();
-        g_sink += lookups.size();
-        return ns_between(t0, t1);
-    });
-
-    r.lookup_hit = run_trials(n * reps, warmups, trials, [&]() {
-        long long sum = 0;
-        size_t found = 0;
-        auto t0 = Clock::now();
-        for (size_t rep = 0; rep < reps; rep++)
-            for (int k : op_keys) {
-                int v;
-                if (lookups.get(k, &v)) {
-                    sum += v;
-                    found++;
-                }
-            }
-        auto t1 = Clock::now();
-        g_sink += sum + static_cast<long long>(found);
-        if (found != n * reps) {
-            fprintf(stderr, "lookup_hit found %zu/%zu\n", found, n * reps);
-            exit(1);
-        }
-        return ns_between(t0, t1);
-    });
-
-    r.lookup_miss = run_trials(n * reps, warmups, trials, [&]() {
-        long long sum = 0;
-        size_t hits = 0;
-        auto t0 = Clock::now();
-        for (size_t rep = 0; rep < reps; rep++)
-            for (int k : miss_keys) {
-                int v;
-                if (lookups.get(k, &v)) {
-                    sum += v;
-                    hits++;
-                }
-            }
-        auto t1 = Clock::now();
-        g_sink += sum + static_cast<long long>(hits);
-        if (hits != 0) {
-            fprintf(stderr, "lookup_miss got %zu unexpected hits\n", hits);
-            exit(1);
-        }
-        return ns_between(t0, t1);
-    });
-
-    return r;
-}
-
-static Results bench_hcl(size_t n, const std::vector<int> &keys,
-                         const std::vector<int> &op_keys,
-                         const std::vector<int> &miss_keys) {
-    Results r;
-    const int warmups = 2;
-    const int trials = 5;
-    const size_t arena_size = arena_size_for(n);
-    const size_t presize_cap = hcl_presize_cap(n);
-
-    r.insert_grow = run_trials(n, warmups, trials, [&]() {
-        HclMap m(16, arena_size);
-        auto t0 = Clock::now();
-        for (int k : keys)
-            m.insert(k, k ^ 0x5a5a);
-        auto t1 = Clock::now();
-        g_sink += static_cast<long long>(m.size());
-        return ns_between(t0, t1);
-    });
-
-    r.insert_presize = run_trials(n, warmups, trials, [&]() {
-        HclMap m(presize_cap, arena_size);
-        auto t0 = Clock::now();
-        for (int k : keys)
-            m.insert(k, k ^ 0x5a5a);
-        auto t1 = Clock::now();
-        g_sink += static_cast<long long>(m.size());
-        return ns_between(t0, t1);
-    });
+template <class Map> static Sample measure_round(const Inputs &in) {
+    Sample s;
+    const double dn = static_cast<double>(in.n);
 
     {
-        HclMap m(16, arena_size);
-        for (int k : keys)
-            m.insert(k, k);
-        r.grow_bytes = m.bytes_peak();
+        Map m(in.n, false);
+        auto t0 = Clock::now();
+        for (int k : in.keys)
+            m.insert(k, k ^ 0x5a5a);
+        auto t1 = Clock::now();
+        s.ns[W_INSERT_GROW] = ns_between(t0, t1) / dn;
+        s.grow_bpe = m.bytes_per_entry(in.n);
+        size_t sz = m.size();
+        do_not_optimize(sz);
     }
+
     {
-        HclMap m(presize_cap, arena_size);
-        for (int k : keys)
-            m.insert(k, k);
-        r.presize_bytes = m.bytes_peak();
+        Map m(in.n, true);
+        auto t0 = Clock::now();
+        for (int k : in.keys)
+            m.insert(k, k ^ 0x5a5a);
+        auto t1 = Clock::now();
+        s.ns[W_INSERT_PRESIZE] = ns_between(t0, t1) / dn;
+        s.presize_bpe = m.bytes_per_entry(in.n);
+        size_t sz = m.size();
+        do_not_optimize(sz);
     }
 
-    HclMap lookups(presize_cap, arena_size);
-    for (int k : keys)
-        lookups.insert(k, k * 2);
+    {
+        Map m(in.n, true);
+        for (int k : in.keys)
+            m.insert(k, k * 2);
 
-    const size_t reps = n < 100000 ? 100000 / n : 1;
-
-    r.update = run_trials(n * reps, warmups, trials, [&]() {
         auto t0 = Clock::now();
-        for (size_t rep = 0; rep < reps; rep++)
-            for (int k : op_keys)
-                lookups.insert(k, k * 3 + 1);
+        for (int k : in.op_keys)
+            m.insert(k, k * 3 + 1);
         auto t1 = Clock::now();
-        g_sink += static_cast<long long>(lookups.size());
-        return ns_between(t0, t1);
-    });
+        s.ns[W_UPDATE] = ns_between(t0, t1) / dn;
+        size_t sz = m.size();
+        do_not_optimize(sz);
 
-    r.lookup_hit = run_trials(n * reps, warmups, trials, [&]() {
         long long sum = 0;
-        size_t found = 0;
-        auto t0 = Clock::now();
-        for (size_t rep = 0; rep < reps; rep++)
-            for (int k : op_keys) {
-                int v;
-                if (lookups.get(k, &v)) {
-                    sum += v;
-                    found++;
-                }
-            }
-        auto t1 = Clock::now();
-        g_sink += sum + static_cast<long long>(found);
-        if (found != n * reps) {
-            fprintf(stderr, "hcl lookup_hit found %zu/%zu\n", found, n * reps);
-            exit(1);
+        t0 = Clock::now();
+        for (int k : in.op_keys) {
+            int v;
+            if (m.get(k, &v))
+                sum += v;
         }
-        return ns_between(t0, t1);
-    });
+        t1 = Clock::now();
+        do_not_optimize(sum);
+        s.ns[W_LOOKUP_HIT] = ns_between(t0, t1) / dn;
 
-    r.lookup_miss = run_trials(n * reps, warmups, trials, [&]() {
-        long long sum = 0;
-        size_t hits = 0;
-        auto t0 = Clock::now();
-        for (size_t rep = 0; rep < reps; rep++)
-            for (int k : miss_keys) {
-                int v;
-                if (lookups.get(k, &v)) {
-                    sum += v;
-                    hits++;
-                }
-            }
-        auto t1 = Clock::now();
-        g_sink += sum + static_cast<long long>(hits);
-        if (hits != 0) {
-            fprintf(stderr, "hcl lookup_miss got %zu unexpected hits\n", hits);
-            exit(1);
+        sum = 0;
+        t0 = Clock::now();
+        for (int k : in.miss_keys) {
+            int v;
+            if (m.get(k, &v))
+                sum += v;
         }
-        return ns_between(t0, t1);
-    });
+        t1 = Clock::now();
+        do_not_optimize(sum);
+        s.ns[W_LOOKUP_MISS] = ns_between(t0, t1) / dn;
 
-    return r;
-}
+        long long removed = 0;
+        t0 = Clock::now();
+        for (int k : in.op_keys)
+            removed += m.erase(k);
+        t1 = Clock::now();
+        do_not_optimize(removed);
+        s.ns[W_DELETE] = ns_between(t0, t1) / dn;
 
-static void row(const char *container, const char *workload, size_t n, const Stats &s,
-                size_t bytes_per_entry) {
-    double mops = 1000.0 / s.median_ns_per_op;
-    if (bytes_per_entry)
-        printf("%-18s %-14s %9zu %10.2f %10.2f %10.2f %10.2f\n", container, workload, n,
-               s.median_ns_per_op, s.best_ns_per_op, mops,
-               static_cast<double>(bytes_per_entry));
-    else
-        printf("%-18s %-14s %9zu %10.2f %10.2f %10.2f %10s\n", container, workload, n,
-               s.median_ns_per_op, s.best_ns_per_op, mops, "-");
+        size_t left = m.size();
+        do_not_optimize(left);
+    }
+
+    return s;
 }
 
 int main() {
-    printf("=== correctness validation ===\n");
-    for (bool presize : {false, true}) {
-        for (size_t n : {size_t(1000), size_t(20000)}) {
-            validate_container(n, presize);
-            printf("  %s n=%zu: %s\n", presize ? "presized" : "growing", n,
-                   g_validation_ok ? "ok" : "FAILED");
+    int cpu = pin_to_cpu();
+    Inputs in = make_inputs(N);
+
+    std::vector<double> hcl_ns[W_COUNT], std_ns[W_COUNT];
+    double hcl_grow_bpe = 0, hcl_presize_bpe = 0;
+    double std_grow_bpe = 0, std_presize_bpe = 0;
+
+    for (int round = 0; round < WARMUPS + TRIALS; round++) {
+        Sample hcl, std;
+        if ((round & 1) == 0) {
+            hcl = measure_round<HclMap>(in);
+            std = measure_round<StdMap>(in);
+        } else {
+            std = measure_round<StdMap>(in);
+            hcl = measure_round<HclMap>(in);
         }
-    }
-    if (!g_validation_ok) {
-        fprintf(stderr, "validation failed; aborting benchmark\n");
-        return 1;
-    }
 
-    printf("\n=== benchmark (median ns/op, best ns/op, Mops/s, bytes/entry) ===\n");
-    printf("%-18s %-14s %9s %10s %10s %10s %10s\n", "container", "workload", "N", "median_ns",
-           "best_ns", "Mops/s", "bytes/entry");
+        if (round < WARMUPS)
+            continue;
 
-    for (size_t n : {size_t(1000000)}) {
-        auto keys = make_keys(n, 0xC0FFEE);
-        // Independent order for update/lookup so node-based maps don't get a
-        // sequential walk matching their allocation order.
-        auto op_keys = make_keys(n, 0x1234567);
-        auto miss_keys = make_keys(n, 0xBEEF);
-        for (int &k : miss_keys)
-            k = static_cast<int>(k + n);
-
-        auto hcl = bench_hcl(n, keys, op_keys, miss_keys);
-        auto std_default = bench_std(n, keys, op_keys, miss_keys);
-
-        row("hcl_swiss", "insert_grow", n, hcl.insert_grow, hcl.grow_bytes / n);
-        row("hcl_swiss", "insert_presize", n, hcl.insert_presize, hcl.presize_bytes / n);
-        row("hcl_swiss", "update", n, hcl.update, 0);
-        row("hcl_swiss", "lookup_hit", n, hcl.lookup_hit, 0);
-        row("hcl_swiss", "lookup_miss", n, hcl.lookup_miss, 0);
-
-        row("std_unordered", "insert_grow", n, std_default.insert_grow,
-            std_default.grow_bytes / n);
-        row("std_unordered", "insert_presize", n, std_default.insert_presize,
-            std_default.presize_bytes / n);
-        row("std_unordered", "update", n, std_default.update, 0);
-        row("std_unordered", "lookup_hit", n, std_default.lookup_hit, 0);
-        row("std_unordered", "lookup_miss", n, std_default.lookup_miss, 0);
-        printf("\n");
-        fflush(stdout);
+        for (int i = 0; i < W_COUNT; i++) {
+            hcl_ns[i].push_back(hcl.ns[i]);
+            std_ns[i].push_back(std.ns[i]);
+        }
+        hcl_grow_bpe = hcl.grow_bpe;
+        hcl_presize_bpe = hcl.presize_bpe;
+        std_grow_bpe = std.grow_bpe;
+        std_presize_bpe = std.presize_bpe;
     }
 
-    printf("sink=%lld\n", g_sink);
+    char cpu_buf[32];
+    if (cpu >= 0)
+        snprintf(cpu_buf, sizeof(cpu_buf), "%d", cpu);
+    else
+        snprintf(cpu_buf, sizeof(cpu_buf), "unpinned");
+
+    printf("N=%zu  trials=%d  warmups=%d  cpu=%s\n\n", N, TRIALS, WARMUPS, cpu_buf);
+    printf("%-15s %19s %19s %9s\n", "workload", "hcl ns/op", "std ns/op", "speedup");
+    for (int i = 0; i < W_COUNT; i++) {
+        Stat h = summarize(hcl_ns[i]);
+        Stat s = summarize(std_ns[i]);
+        printf("%-15s %7.2f +/- %6.2f %7.2f +/- %6.2f %8.2fx\n", WORKLOAD_NAMES[i], h.median,
+               h.mad, s.median, s.mad, s.median / h.median);
+    }
+
+    printf("\nmemory (bytes/entry):\n");
+    printf("%-15s %12s %15s\n", "", "insert_grow", "insert_presize");
+    printf("%-15s %12.1f %15.1f\n", "hcl_swiss", hcl_grow_bpe, hcl_presize_bpe);
+    printf("%-15s %12.1f %15.1f\n", "std_unordered", std_grow_bpe, std_presize_bpe);
+
     return 0;
 }

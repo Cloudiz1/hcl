@@ -289,7 +289,7 @@ static inline u64 __hcl_hash_large(void *data, usize len) {
     u64 result = len * PRIME64_1;
     const u64 *last_stripe = (u64 *)((char *)data + len - 64);
 
-    _Alignas(32) u64 acc[8] = {
+    alignas(32) u64 acc[8] = {
         PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3,
         PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1};
 
@@ -458,12 +458,12 @@ static inline size_t __hcl_load_limit(size_t cap) {
                                                                                                        \
         size_t control_bytes = ncap + HCL_GROUP_SIZE;                                                  \
         uint8_t *old_control = map->control;                                                           \
-        uint8_t *new_control = hcl_alloc(map->arena, control_bytes);                                   \
+        uint8_t *new_control = (uint8_t *)hcl_alloc(map->arena, control_bytes);                                   \
         memset(new_control, HCL_EMPTY, control_bytes);                                                 \
                                                                                                        \
         size_t slot_bytes = ncap * sizeof(hcl_pair_##name);                                            \
         hcl_pair_##name *old_slots = map->slots;                                                       \
-        hcl_pair_##name *new_slots = hcl_alloc(map->arena, slot_bytes);                                \
+        hcl_pair_##name *new_slots = (hcl_pair_##name *)hcl_alloc(map->arena, slot_bytes);                                \
                                                                                                        \
         map->mask = ncap - 1;                                                                          \
         map->growth_left = __hcl_load_limit(ncap) - map->len;                                          \
