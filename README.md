@@ -22,16 +22,16 @@ A collection of header-only libraries: bump allocator, generic dynamic arrays, a
 
 ## Benchmark 
 
-Compares HCL's implementation of an `int->int` map against C++'s `std::unordered_map<int, int>`. Benched with 1 million entries, 2 warmup rounds, and 9 measured rounds. Picked median ± MAD (median absolute deviation) over p10-p90 so a single outlier doesn't skew the results. Below are benchmarks I measured on an i7-6820HQ (single core; flags: `-O3 -march=native -DNDEBUG`).
+Compares HCL's implementation of an `int->int` map against C++'s `std::unordered_map<int, int>`. Benched with 1 million entries, 2 warmup rounds, and 9 measured rounds. Picked median ± MAD (median absolute deviation) over p10-p90 so a single outlier doesn't skew the results. Below are benchmarks I measured on an i7-10610U (pinned to one CPU core; flags: `-O3 -march=native -DNDEBUG`).
 
 | workload | hcl ns/op | std ns/op | speedup |
 | --- | ---: | ---: | ---: |
-| insert_grow | 55.31 ± 0.86 | 170.75 ± 1.65 | 3.09× |
-| insert_presize | 22.56 ± 0.10 | 69.57 ± 1.37 | 3.08× |
-| update | 35.02 ± 0.16 | 177.58 ± 0.59 | 5.07× |
-| lookup_hit | 32.75 ± 0.28 | 71.81 ± 0.40 | 2.19× |
-| lookup_miss | 13.36 ± 0.09 | 108.67 ± 0.35 | 8.13× |
-| delete | 30.36 ± 0.13 | 322.60 ± 2.82 | 10.63× |
+| insert_grow | 53.18 ± 0.88 | 178.98 ± 5.17 | 3.37× |
+| insert_presize | 19.23 ± 0.03 | 68.31 ± 6.88 | 3.55× |
+| update | 33.89 ± 0.73 | 194.29 ± 7.04 | 5.73× |
+| lookup_hit | 33.32 ± 0.87 | 76.48 ± 3.56 | 2.29× |
+| lookup_miss | 13.89 ± 0.37 | 112.05 ± 5.14 | 8.07× |
+| delete | 34.06 ± 0.80 | 329.08 ± 4.62 | 9.66× |
 
 ### Workloads:
 - `insert_grow`: measures the typical case, inserting from a minimally sized map (including resizing).
