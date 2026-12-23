@@ -15,6 +15,7 @@
 #include <emmintrin.h>
 #include <immintrin.h>
 #include <mmintrin.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -370,252 +371,251 @@ static inline size_t __hcl_load_limit(size_t cap) {
     return (size_t)((float)HCL_LOAD_FACTOR * cap);
 }
 
-#define hcl_define_map(K, V, name)                                                                     \
-    typedef struct {                                                                                   \
-        K key;                                                                                         \
-        V value;                                                                                       \
-    } hcl_pair_##name;                                                                                 \
-                                                                                                       \
-    typedef struct {                                                                                   \
-        hcl_arena *arena;                                                                              \
-        size_t mask;        /* cap - 1, used more, saves ops */                                        \
-        size_t len;         /* live slots */                                                           \
-        size_t growth_left; /* remaining inserts before rehash; tombstones count against it */         \
-        bool (*eq)(const K *, const K *);                                                              \
-        uint64_t (*hash)(const K *);                                                                   \
-        hcl_pair_##name *slots; /* backing array */                                                    \
-        uint8_t *control;       /* control cap + 16, to avoid wrapping */                              \
-    } hcl_map_##name;                                                                                  \
-                                                                                                       \
-    static inline hcl_map_##name *hcl_map_##name##_initc(                                              \
-        hcl_arena *arena,                                                                              \
-        uint64_t (*hash)(const K *),                                                                   \
-        bool (*eq)(const K *, const K *),                                                              \
-        size_t count) {                                                                                \
-                                                                                                       \
-        assert(count >= HCL_GROUP_SIZE && HCL_IS_POWER2(count));                                       \
-                                                                                                       \
-        /* pick the larger alignment */                                                                \
-        size_t pa = alignof(hcl_pair_##name);                                                          \
-        size_t ma = alignof(hcl_map_##name);                                                           \
-        size_t alignment = pa > ma ? pa : ma;                                                          \
-                                                                                                       \
-        /* slots should be aligned too! */                                                             \
-        size_t slots_off = (sizeof(hcl_map_##name) + pa - 1) & ~(pa - 1);                              \
-        size_t slot_bytes = count * sizeof(hcl_pair_##name);                                           \
-        size_t ctrl_off = slots_off + slot_bytes;                                                      \
-        size_t ctrl_bytes = count + HCL_GROUP_SIZE;                                                    \
-        size_t total_size = slots_off + slot_bytes + ctrl_bytes;                                       \
-        void *mem = hcl_alloc_align(arena, total_size, alignment);                                     \
-        hcl_map_##name *map = (hcl_map_##name *)mem;                                                   \
-                                                                                                       \
-        map->arena = arena;                                                                            \
-        map->mask = count - 1;                                                                         \
-        map->len = 0;                                                                                  \
-        map->growth_left = __hcl_load_limit(map->mask + 1);                                            \
-        map->hash = hash;                                                                              \
-        map->eq = eq;                                                                                  \
-                                                                                                       \
-        map->slots = (hcl_pair_##name *)((char *)mem + slots_off);                                     \
-        map->control = (uint8_t *)((char *)mem + ctrl_off);                                            \
-                                                                                                       \
-        memset(map->control, HCL_EMPTY, ctrl_bytes);                                                   \
-        return map;                                                                                    \
-    }                                                                                                  \
-                                                                                                       \
-    /* assumes no duplicate keys, and also doesnt resize or update header                              \
-     * this should only be called while resizing or if the cap is guarenteed to be high enough*/       \
+#define hcl_define_map(K, V, name)                                                                       \
+    typedef struct {                                                                                     \
+        K key;                                                                                           \
+        V value;                                                                                         \
+    } hcl_pair_##name;                                                                                   \
+                                                                                                         \
+    typedef struct {                                                                                     \
+        hcl_arena *arena;                                                                                \
+        size_t mask;        /* cap - 1, used more, saves ops */                                          \
+        size_t len;         /* live slots */                                                             \
+        size_t growth_left; /* remaining inserts before rehash; tombstones count against it */           \
+        bool (*eq)(const K *, const K *);                                                                \
+        uint64_t (*hash)(const K *);                                                                     \
+        hcl_pair_##name *slots; /* backing array */                                                      \
+        uint8_t *control;       /* control cap + 16, to avoid wrapping */                                \
+    } hcl_map_##name;                                                                                    \
+                                                                                                         \
+    static inline hcl_map_##name *hcl_map_##name##_initc(                                                \
+        hcl_arena *arena,                                                                                \
+        uint64_t (*hash)(const K *),                                                                     \
+        bool (*eq)(const K *, const K *),                                                                \
+        size_t count) {                                                                                  \
+                                                                                                         \
+        assert(count >= HCL_GROUP_SIZE && HCL_IS_POWER2(count));                                         \
+                                                                                                         \
+        /* pick the larger alignment */                                                                  \
+        size_t pa = alignof(hcl_pair_##name);                                                            \
+        size_t ma = alignof(hcl_map_##name);                                                             \
+        size_t alignment = pa > ma ? pa : ma;                                                            \
+                                                                                                         \
+        /* slots should be aligned too! */                                                               \
+        size_t slots_off = (sizeof(hcl_map_##name) + pa - 1) & ~(pa - 1);                                \
+        size_t slot_bytes = count * sizeof(hcl_pair_##name);                                             \
+        size_t ctrl_off = slots_off + slot_bytes;                                                        \
+        size_t ctrl_bytes = count + HCL_GROUP_SIZE;                                                      \
+        size_t total_size = slots_off + slot_bytes + ctrl_bytes;                                         \
+        void *mem = hcl_alloc_align(arena, total_size, alignment);                                       \
+        hcl_map_##name *map = (hcl_map_##name *)mem;                                                     \
+                                                                                                         \
+        map->arena = arena;                                                                              \
+        map->mask = count - 1;                                                                           \
+        map->len = 0;                                                                                    \
+        map->growth_left = __hcl_load_limit(map->mask + 1);                                              \
+        map->hash = hash;                                                                                \
+        map->eq = eq;                                                                                    \
+                                                                                                         \
+        map->slots = (hcl_pair_##name *)((char *)mem + slots_off);                                       \
+        map->control = (uint8_t *)((char *)mem + ctrl_off);                                              \
+                                                                                                         \
+        memset(map->control, HCL_EMPTY, ctrl_bytes);                                                     \
+        return map;                                                                                      \
+    }                                                                                                    \
+                                                                                                         \
+    /* assumes no duplicate keys, and also doesnt resize or update header                                \
+     * this should only be called while resizing or if the cap is guarenteed to be high enough*/         \
     static inline void __hcl_map_##name##_insert_fast(hcl_map_##name *map, const K key, const V value) { \
-        uint64_t h = map->hash(&key);                                                                  \
-        uint64_t h1 = h >> 7;                                                                          \
-        uint8_t h2 = h & 0x7F;                                                                         \
-                                                                                                       \
-        size_t pos = h1 & map->mask;                                                                   \
-        size_t probe = 0;                                                                              \
-                                                                                                       \
-        for (;;) {                                                                                     \
-            uint16_t m = __hcl_find_insertable((uint8_t *)((char *)map->control + pos));               \
-            if (m) {                                                                                   \
-                size_t i = (pos + __builtin_ctz(m)) & map->mask;                                       \
-                map->slots[i] = (hcl_pair_##name){                                                     \
-                    .key = key,                                                                        \
-                    .value = value,                                                                    \
-                };                                                                                     \
-                                                                                                       \
-                map->control[i] = h2;                                                                  \
-                if (i < HCL_GROUP_SIZE)                                                                \
-                    map->control[map->mask + 1 + i] = h2;                                              \
-                                                                                                       \
-                return;                                                                                \
-            }                                                                                          \
-                                                                                                       \
-            pos = __hcl_add_probe(pos, &probe, map->mask);                                             \
-        }                                                                                              \
-    }                                                                                                  \
-                                                                                                       \
+        uint64_t h = map->hash(&key);                                                                    \
+        uint64_t h1 = h >> 7;                                                                            \
+        uint8_t h2 = h & 0x7F;                                                                           \
+                                                                                                         \
+        size_t pos = h1 & map->mask;                                                                     \
+        size_t probe = 0;                                                                                \
+                                                                                                         \
+        for (;;) {                                                                                       \
+            uint16_t m = __hcl_find_insertable((uint8_t *)((char *)map->control + pos));                 \
+            if (m) {                                                                                     \
+                size_t i = (pos + __builtin_ctz(m)) & map->mask;                                         \
+                map->slots[i] = (hcl_pair_##name){                                                       \
+                    .key = key,                                                                          \
+                    .value = value,                                                                      \
+                };                                                                                       \
+                                                                                                         \
+                map->control[i] = h2;                                                                    \
+                if (i < HCL_GROUP_SIZE)                                                                  \
+                    map->control[map->mask + 1 + i] = h2;                                                \
+                                                                                                         \
+                return;                                                                                  \
+            }                                                                                            \
+                                                                                                         \
+            pos = __hcl_add_probe(pos, &probe, map->mask);                                               \
+        }                                                                                                \
+    }                                                                                                    \
+                                                                                                         \
     static inline void __hcl_map_##name##_rehash(hcl_map_##name *map, size_t ncap) {                     \
-        size_t old_cap = map->mask + 1;                                                                \
-                                                                                                       \
-        size_t control_bytes = ncap + HCL_GROUP_SIZE;                                                  \
-        uint8_t *old_control = map->control;                                                           \
-        uint8_t *new_control = (uint8_t *)hcl_alloc(map->arena, control_bytes);                                   \
-        memset(new_control, HCL_EMPTY, control_bytes);                                                 \
-                                                                                                       \
-        size_t slot_bytes = ncap * sizeof(hcl_pair_##name);                                            \
-        hcl_pair_##name *old_slots = map->slots;                                                       \
-        hcl_pair_##name *new_slots = (hcl_pair_##name *)hcl_alloc(map->arena, slot_bytes);                                \
-                                                                                                       \
-        map->mask = ncap - 1;                                                                          \
-        map->growth_left = __hcl_load_limit(ncap) - map->len;                                          \
-        map->control = new_control;                                                                    \
-        map->slots = new_slots;                                                                        \
-                                                                                                       \
-        for (size_t pos = 0; pos < old_cap; pos += HCL_GROUP_SIZE) {                                   \
-            uint16_t m = ~__hcl_find_insertable((uint8_t *)((char *)old_control + pos));               \
-            while (m) {                                                                                \
-                /* omit mask, we know we have enough room */                                           \
-                size_t i = pos + __builtin_ctz(m);                                                     \
-                hcl_pair_##name pair = old_slots[i];                                                   \
+        size_t old_cap = map->mask + 1;                                                                  \
+                                                                                                         \
+        size_t control_bytes = ncap + HCL_GROUP_SIZE;                                                    \
+        uint8_t *old_control = map->control;                                                             \
+        uint8_t *new_control = (uint8_t *)hcl_alloc(map->arena, control_bytes);                          \
+        memset(new_control, HCL_EMPTY, control_bytes);                                                   \
+                                                                                                         \
+        size_t slot_bytes = ncap * sizeof(hcl_pair_##name);                                              \
+        hcl_pair_##name *old_slots = map->slots;                                                         \
+        hcl_pair_##name *new_slots = (hcl_pair_##name *)hcl_alloc(map->arena, slot_bytes);               \
+                                                                                                         \
+        map->mask = ncap - 1;                                                                            \
+        map->growth_left = __hcl_load_limit(ncap) - map->len;                                            \
+        map->control = new_control;                                                                      \
+        map->slots = new_slots;                                                                          \
+                                                                                                         \
+        for (size_t pos = 0; pos < old_cap; pos += HCL_GROUP_SIZE) {                                     \
+            uint16_t m = ~__hcl_find_insertable((uint8_t *)((char *)old_control + pos));                 \
+            while (m) {                                                                                  \
+                /* omit mask, we know we have enough room */                                             \
+                size_t i = pos + __builtin_ctz(m);                                                       \
+                hcl_pair_##name pair = old_slots[i];                                                     \
                 __hcl_map_##name##_insert_fast(map, pair.key, pair.value);                               \
-                m &= m - 1;                                                                            \
-            }                                                                                          \
-        }                                                                                              \
-                                                                                                       \
-    }                                                                                                  \
-                                                                                                       \
+                m &= m - 1;                                                                              \
+            }                                                                                            \
+        }                                                                                                \
+    }                                                                                                    \
+                                                                                                         \
     static inline void hcl_map_##name##_insert(hcl_map_##name *map, K key, V value) {                    \
-        uint64_t h = map->hash(&key);                                                                  \
-        uint64_t h1 = h >> 7;                                                                          \
-        uint8_t h2 = h & 0x7F;                                                                         \
-                                                                                                       \
-        size_t pos = h1 & map->mask;                                                                   \
-        size_t probe = 0;                                                                              \
-        size_t target = SIZE_MAX;                                                                      \
-                                                                                                       \
-        for (;;) {                                                                                     \
-            const uint8_t *ctrl = map->control + pos;                                                  \
-            uint16_t m = __hcl_find_eq(h2, ctrl);                                                      \
-                                                                                                       \
-            /* two cases, we find that the key already exists, or we insert a new one */               \
-            while (m) { /* we found the same h2 hash */                                                \
-                size_t i = (pos + __builtin_ctz(m)) & map->mask;                                       \
-                if (map->eq(&map->slots[i].key, &key)) {                                               \
-                    /* we found the same key! */                                                       \
-                    map->slots[i].value = value;                                                       \
-                    return;                                                                            \
-                }                                                                                      \
-                /* clears the bit we just checked */                                                   \
-                m &= m - 1;                                                                            \
-            }                                                                                          \
-                                                                                                       \
-            /* otherwise, we try to find an empty slot */                                              \
-            if (target == SIZE_MAX) {                                                                  \
-                uint16_t ins = __hcl_find_insertable(ctrl);                                            \
-                                                                                                       \
-                /* makes sure its not zero */                                                          \
-                if (ins)                                                                               \
-                    target = (pos + __builtin_ctz(ins)) & map->mask;                                   \
-            }                                                                                          \
-                                                                                                       \
-            /* if we find an empty block, we can be confident the key doesnt exist */                  \
-            if (__hcl_find_eq(HCL_EMPTY, ctrl))                                                        \
-                break;                                                                                 \
-                                                                                                       \
-            /* quadratic probing */                                                                    \
-            pos = __hcl_add_probe(pos, &probe, map->mask);                                             \
-        }                                                                                              \
-                                                                                                       \
-        /* key doesn't already exist */                                                                \
-        if (map->growth_left == 0) {                                                                   \
-            /* rehash: same cap if live entries fit (purges tombstones), otherwise grow */             \
-            size_t cap = map->mask + 1;                                                                \
-            size_t ncap = cap;                                                                         \
-            if (map->len + 1 > __hcl_load_limit(cap))                                                  \
-                ncap = cap * 2;                                                                        \
+        uint64_t h = map->hash(&key);                                                                    \
+        uint64_t h1 = h >> 7;                                                                            \
+        uint8_t h2 = h & 0x7F;                                                                           \
+                                                                                                         \
+        size_t pos = h1 & map->mask;                                                                     \
+        size_t probe = 0;                                                                                \
+        size_t target = SIZE_MAX;                                                                        \
+                                                                                                         \
+        for (;;) {                                                                                       \
+            const uint8_t *ctrl = map->control + pos;                                                    \
+            uint16_t m = __hcl_find_eq(h2, ctrl);                                                        \
+                                                                                                         \
+            /* two cases, we find that the key already exists, or we insert a new one */                 \
+            while (m) { /* we found the same h2 hash */                                                  \
+                size_t i = (pos + __builtin_ctz(m)) & map->mask;                                         \
+                if (map->eq(&map->slots[i].key, &key)) {                                                 \
+                    /* we found the same key! */                                                         \
+                    map->slots[i].value = value;                                                         \
+                    return;                                                                              \
+                }                                                                                        \
+                /* clears the bit we just checked */                                                     \
+                m &= m - 1;                                                                              \
+            }                                                                                            \
+                                                                                                         \
+            /* otherwise, we try to find an empty slot */                                                \
+            if (target == SIZE_MAX) {                                                                    \
+                uint16_t ins = __hcl_find_insertable(ctrl);                                              \
+                                                                                                         \
+                /* makes sure its not zero */                                                            \
+                if (ins)                                                                                 \
+                    target = (pos + __builtin_ctz(ins)) & map->mask;                                     \
+            }                                                                                            \
+                                                                                                         \
+            /* if we find an empty block, we can be confident the key doesnt exist */                    \
+            if (__hcl_find_eq(HCL_EMPTY, ctrl))                                                          \
+                break;                                                                                   \
+                                                                                                         \
+            /* quadratic probing */                                                                      \
+            pos = __hcl_add_probe(pos, &probe, map->mask);                                               \
+        }                                                                                                \
+                                                                                                         \
+        /* key doesn't already exist */                                                                  \
+        if (map->growth_left == 0) {                                                                     \
+            /* rehash: same cap if live entries fit (purges tombstones), otherwise grow */               \
+            size_t cap = map->mask + 1;                                                                  \
+            size_t ncap = cap;                                                                           \
+            if (map->len + 1 > __hcl_load_limit(cap))                                                    \
+                ncap = cap * 2;                                                                          \
             __hcl_map_##name##_rehash(map, ncap);                                                        \
             __hcl_map_##name##_insert_fast(map, key, value);                                             \
-            map->growth_left--;                                                                        \
-            map->len++;                                                                                \
-            return;                                                                                    \
-        }                                                                                              \
-                                                                                                       \
-        uint8_t old = map->control[target];                                                            \
-        /* just insert */                                                                              \
-        map->slots[target] = (hcl_pair_##name){                                                        \
-            .key = key,                                                                                \
-            .value = value,                                                                            \
-        };                                                                                             \
-                                                                                                       \
-        map->control[target] = h2;                                                                     \
-        if (target < HCL_GROUP_SIZE)                                                                   \
-            /* mirror lower bits */                                                                    \
-            /* cap == mask + 1, so mirror starts at mask + 1 */                                        \
-            map->control[map->mask + 1 + target] = h2;                                                 \
-                                                                                                       \
-        /* reuse deleted ones */                                                                       \
-        if (old == HCL_EMPTY)                                                                          \
-            map->growth_left--;                                                                        \
-                                                                                                       \
-        map->len++;                                                                                    \
-    }                                                                                                  \
-                                                                                                       \
-    static inline size_t __hcl_map_##name##_find_slot(hcl_map_##name *map, const K *key) {              \
-        uint64_t h = map->hash(key);                                                                   \
-        uint64_t h1 = h >> 7;                                                                          \
-        uint8_t h2 = h & 0x7F;                                                                         \
-                                                                                                       \
-        size_t pos = h1 & map->mask;                                                                   \
-        size_t probe = 0;                                                                              \
-                                                                                                       \
-        for (;;) {                                                                                     \
-            const uint8_t *ctrl = map->control + pos;                                                  \
-            size_t m = __hcl_find_eq(h2, ctrl);                                                        \
-                                                                                                       \
-            /* resolve collisions */                                                                   \
-            while (m) {                                                                                \
-                size_t i = (pos + __builtin_ctz(m)) & map->mask;                                       \
-                if (map->eq(&map->slots[i].key, key))                                                  \
-                    return i;                                                                          \
-                m &= m - 1;                                                                            \
-            }                                                                                          \
-                                                                                                       \
-            /* if we found an empty, the key is not in the map */                                      \
-            if (__hcl_find_eq(HCL_EMPTY, ctrl))                                                        \
-                break;                                                                                 \
-                                                                                                       \
-            /* otherwise, keep probing */                                                              \
-            pos = __hcl_add_probe(pos, &probe, map->mask);                                             \
-        }                                                                                              \
-                                                                                                       \
-        return SIZE_MAX;                                                                               \
-    }                                                                                                  \
-                                                                                                       \
-    static inline bool hcl_map_##name##_get(hcl_map_##name *map, K key, V *value) {                                    \
+            map->growth_left--;                                                                          \
+            map->len++;                                                                                  \
+            return;                                                                                      \
+        }                                                                                                \
+                                                                                                         \
+        uint8_t old = map->control[target];                                                              \
+        /* just insert */                                                                                \
+        map->slots[target] = (hcl_pair_##name){                                                          \
+            .key = key,                                                                                  \
+            .value = value,                                                                              \
+        };                                                                                               \
+                                                                                                         \
+        map->control[target] = h2;                                                                       \
+        if (target < HCL_GROUP_SIZE)                                                                     \
+            /* mirror lower bits */                                                                      \
+            /* cap == mask + 1, so mirror starts at mask + 1 */                                          \
+            map->control[map->mask + 1 + target] = h2;                                                   \
+                                                                                                         \
+        /* reuse deleted ones */                                                                         \
+        if (old == HCL_EMPTY)                                                                            \
+            map->growth_left--;                                                                          \
+                                                                                                         \
+        map->len++;                                                                                      \
+    }                                                                                                    \
+                                                                                                         \
+    static inline size_t __hcl_map_##name##_find_slot(hcl_map_##name *map, const K *key) {               \
+        uint64_t h = map->hash(key);                                                                     \
+        uint64_t h1 = h >> 7;                                                                            \
+        uint8_t h2 = h & 0x7F;                                                                           \
+                                                                                                         \
+        size_t pos = h1 & map->mask;                                                                     \
+        size_t probe = 0;                                                                                \
+                                                                                                         \
+        for (;;) {                                                                                       \
+            const uint8_t *ctrl = map->control + pos;                                                    \
+            size_t m = __hcl_find_eq(h2, ctrl);                                                          \
+                                                                                                         \
+            /* resolve collisions */                                                                     \
+            while (m) {                                                                                  \
+                size_t i = (pos + __builtin_ctz(m)) & map->mask;                                         \
+                if (map->eq(&map->slots[i].key, key))                                                    \
+                    return i;                                                                            \
+                m &= m - 1;                                                                              \
+            }                                                                                            \
+                                                                                                         \
+            /* if we found an empty, the key is not in the map */                                        \
+            if (__hcl_find_eq(HCL_EMPTY, ctrl))                                                          \
+                break;                                                                                   \
+                                                                                                         \
+            /* otherwise, keep probing */                                                                \
+            pos = __hcl_add_probe(pos, &probe, map->mask);                                               \
+        }                                                                                                \
+                                                                                                         \
+        return SIZE_MAX;                                                                                 \
+    }                                                                                                    \
+                                                                                                         \
+    static inline bool hcl_map_##name##_get(hcl_map_##name *map, K key, V *value) {                      \
         size_t i = __hcl_map_##name##_find_slot(map, &key);                                              \
-        if (i == SIZE_MAX)                                                                             \
-            return false;                                                                              \
-        *value = map->slots[i].value;                                                                  \
-        return true;                                                                                   \
-    }                                                                                                  \
-                                                                                                       \
+        if (i == SIZE_MAX)                                                                               \
+            return false;                                                                                \
+        *value = map->slots[i].value;                                                                    \
+        return true;                                                                                     \
+    }                                                                                                    \
+                                                                                                         \
     static inline bool hcl_map_##name##_delete(hcl_map_##name *map, K key) {                             \
         size_t i = __hcl_map_##name##_find_slot(map, &key);                                              \
-        if (i == SIZE_MAX)                                                                             \
-            return false;                                                                              \
-                                                                                                       \
-        map->control[i] = HCL_DELETED;                                                                 \
-        if (i < HCL_GROUP_SIZE)                                                                        \
-            map->control[map->mask + 1 + i] = HCL_DELETED;                                             \
-                                                                                                       \
-        map->len--;                                                                                    \
-        return true;                                                                                   \
-    }                                                                                                  \
-                                                                                                       \
+        if (i == SIZE_MAX)                                                                               \
+            return false;                                                                                \
+                                                                                                         \
+        map->control[i] = HCL_DELETED;                                                                   \
+        if (i < HCL_GROUP_SIZE)                                                                          \
+            map->control[map->mask + 1 + i] = HCL_DELETED;                                               \
+                                                                                                         \
+        map->len--;                                                                                      \
+        return true;                                                                                     \
+    }                                                                                                    \
+                                                                                                         \
     static inline void hcl_map_##name##_clear(hcl_map_##name *map) {                                     \
-        size_t cap = map->mask + 1;                                                                    \
-        memset(map->control, HCL_EMPTY, cap + HCL_GROUP_SIZE);                                         \
-        map->len = 0;                                                                                  \
-        map->growth_left = __hcl_load_limit(cap);                                                      \
+        size_t cap = map->mask + 1;                                                                      \
+        memset(map->control, HCL_EMPTY, cap + HCL_GROUP_SIZE);                                           \
+        map->len = 0;                                                                                    \
+        map->growth_left = __hcl_load_limit(cap);                                                        \
     }
 
 #define __hcl_debug_int(map)                                                          \
