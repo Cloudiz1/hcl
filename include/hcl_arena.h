@@ -10,11 +10,16 @@
 typedef struct {
     void *base;
     size_t offset;
-    size_t capacity;
+    size_t capacity; /* usable bytes after the arena header */
 } hcl_arena;
 
 static inline hcl_arena *hcl_arena_new(size_t size) {
-	void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    size_t total = sizeof(hcl_arena) + size;
+    void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+        fprintf(stderr, "hcl: arena mmap failed\n");
+        exit(1);
+    }
     hcl_arena *arena = (hcl_arena *) mem;
     arena->base = (char *) mem + sizeof(hcl_arena);
     arena->offset = 0;
@@ -46,7 +51,7 @@ static inline void hcl_arena_clear(hcl_arena *arena) {
 }
 
 static inline void hcl_arena_free(hcl_arena *arena) {
-	munmap(arena, arena->capacity); 
+	munmap(arena, sizeof(hcl_arena) + arena->capacity);
 }
 
 #endif

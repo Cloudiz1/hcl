@@ -425,7 +425,7 @@ static inline size_t __hcl_load_limit(size_t cap) {
                                                                                                        \
     /* assumes no duplicate keys, and also doesnt resize or update header                              \
      * this should only be called while resizing or if the cap is guarenteed to be high enough*/       \
-    static inline void __hcl_map_insert_fast_##name(hcl_map_##name *map, const K key, const V value) { \
+    static inline void __hcl_map_##name##_insert_fast(hcl_map_##name *map, const K key, const V value) { \
         uint64_t h = map->hash(&key);                                                                  \
         uint64_t h1 = h >> 7;                                                                          \
         uint8_t h2 = h & 0x7F;                                                                         \
@@ -453,7 +453,7 @@ static inline size_t __hcl_load_limit(size_t cap) {
         }                                                                                              \
     }                                                                                                  \
                                                                                                        \
-    static inline void __hcl_map_rehash_##name(hcl_map_##name *map, size_t ncap) {                     \
+    static inline void __hcl_map_##name##_rehash(hcl_map_##name *map, size_t ncap) {                     \
         size_t old_cap = map->mask + 1;                                                                \
                                                                                                        \
         size_t control_bytes = ncap + HCL_GROUP_SIZE;                                                  \
@@ -476,14 +476,14 @@ static inline size_t __hcl_load_limit(size_t cap) {
                 /* omit mask, we know we have enough room */                                           \
                 size_t i = pos + __builtin_ctz(m);                                                     \
                 hcl_pair_##name pair = old_slots[i];                                                   \
-                __hcl_map_insert_fast_##name(map, pair.key, pair.value);                               \
+                __hcl_map_##name##_insert_fast(map, pair.key, pair.value);                               \
                 m &= m - 1;                                                                            \
             }                                                                                          \
         }                                                                                              \
                                                                                                        \
     }                                                                                                  \
                                                                                                        \
-    static inline void hcl_map_insert_##name(hcl_map_##name *map, K key, V value) {                    \
+    static inline void hcl_map_##name##_insert(hcl_map_##name *map, K key, V value) {                    \
         uint64_t h = map->hash(&key);                                                                  \
         uint64_t h1 = h >> 7;                                                                          \
         uint8_t h2 = h & 0x7F;                                                                         \
@@ -532,8 +532,8 @@ static inline size_t __hcl_load_limit(size_t cap) {
             size_t ncap = cap;                                                                         \
             if (map->len + 1 > __hcl_load_limit(cap))                                                  \
                 ncap = cap * 2;                                                                        \
-            __hcl_map_rehash_##name(map, ncap);                                                        \
-            __hcl_map_insert_fast_##name(map, key, value);                                             \
+            __hcl_map_##name##_rehash(map, ncap);                                                        \
+            __hcl_map_##name##_insert_fast(map, key, value);                                             \
             map->growth_left--;                                                                        \
             map->len++;                                                                                \
             return;                                                                                    \
@@ -559,7 +559,7 @@ static inline size_t __hcl_load_limit(size_t cap) {
         map->len++;                                                                                    \
     }                                                                                                  \
                                                                                                        \
-    static inline size_t __hcl_map_find_slot_##name(hcl_map_##name *map, const K *key) {              \
+    static inline size_t __hcl_map_##name##_find_slot(hcl_map_##name *map, const K *key) {              \
         uint64_t h = map->hash(key);                                                                   \
         uint64_t h1 = h >> 7;                                                                          \
         uint8_t h2 = h & 0x7F;                                                                         \
@@ -590,16 +590,16 @@ static inline size_t __hcl_load_limit(size_t cap) {
         return SIZE_MAX;                                                                               \
     }                                                                                                  \
                                                                                                        \
-    bool hcl_map_get_##name(hcl_map_##name *map, K key, V *value) {                                    \
-        size_t i = __hcl_map_find_slot_##name(map, &key);                                              \
+    static inline bool hcl_map_##name##_get(hcl_map_##name *map, K key, V *value) {                                    \
+        size_t i = __hcl_map_##name##_find_slot(map, &key);                                              \
         if (i == SIZE_MAX)                                                                             \
             return false;                                                                              \
         *value = map->slots[i].value;                                                                  \
         return true;                                                                                   \
     }                                                                                                  \
                                                                                                        \
-    static inline bool hcl_map_delete_##name(hcl_map_##name *map, K key) {                             \
-        size_t i = __hcl_map_find_slot_##name(map, &key);                                              \
+    static inline bool hcl_map_##name##_delete(hcl_map_##name *map, K key) {                             \
+        size_t i = __hcl_map_##name##_find_slot(map, &key);                                              \
         if (i == SIZE_MAX)                                                                             \
             return false;                                                                              \
                                                                                                        \
@@ -611,7 +611,7 @@ static inline size_t __hcl_load_limit(size_t cap) {
         return true;                                                                                   \
     }                                                                                                  \
                                                                                                        \
-    static inline void hcl_map_clear_##name(hcl_map_##name *map) {                                     \
+    static inline void hcl_map_##name##_clear(hcl_map_##name *map) {                                     \
         size_t cap = map->mask + 1;                                                                    \
         memset(map->control, HCL_EMPTY, cap + HCL_GROUP_SIZE);                                         \
         map->len = 0;                                                                                  \

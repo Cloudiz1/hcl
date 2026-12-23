@@ -33,11 +33,11 @@ void hcl_bench_map_destroy(hcl_bench_map *m) {
 }
 
 void hcl_bench_map_insert(hcl_bench_map *m, int key, int value) {
-    hcl_map_insert_int(m->map, key, value);
+    hcl_map_int_insert(m->map, key, value);
 }
 
 bool hcl_bench_map_get(hcl_bench_map *m, int key, int *value) {
-    return hcl_map_get_int(m->map, key, value);
+    return hcl_map_int_get(m->map, key, value);
 }
 
 size_t hcl_bench_map_len(hcl_bench_map *m) { return m->map->len; }

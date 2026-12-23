@@ -33,6 +33,14 @@ void arena_tests() {
     // should align to max_ali
     int *c = hcl_alloc(arena, sizeof(char));
     hcl_assert_eq((uintptr_t)c % sizeof(max_align_t), 0);
+
+    // usable capacity should be allocatable without running past the mapping
+    hcl_arena *small = hcl_arena_new(64);
+    char *full = hcl_alloc_align(small, 64, 1);
+    full[0] = 1;
+    full[63] = 2;
+    hcl_assert_eq(small->offset, 64);
+    hcl_arena_free(small);
 }
 
 int main(void) {
